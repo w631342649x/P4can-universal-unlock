@@ -79,7 +79,7 @@
 #include "text_format_arduino.h"
 #include "json_writer_arduino.h"
 
-#define FW_VERSION "v3.35.3"
+#define FW_VERSION "v3.35.3-stable.1"
 
 #include "continuous_ap_fsm_pure.h"
 #include "p4can_core_state.h"
@@ -95,9 +95,50 @@
 #include "continuous_ap_runtime.h"
 #include "preheat_runtime.h"
 #include "lighting/lighting_runtime.h"
+// TLSSC 免重启 + 毫秒级注入（移植自 VictorHall6055 plus v3.35.3.10，独立任务，不进 CAN 主循环）
+#include "tlssc_norestart.h"
+// can_runtime.h 不做任何改动：它调用 chinaRestoreEcho 的位置本来就是「CAN B 标准数据帧」
+// 的入口，这里用宏把该调用先引到钩子，再由钩子决定是否执行原函数。
+static inline void tlsscNrChinaRestoreHook(uint8_t bus, uint32_t id, uint8_t dlc, const uint8_t *data, uint32_t epoch, uint32_t ms) {
+  tlsscNrObserve331Frames(bus, id, dlc, data);
+  // 免重启的读改重发已接管 0x331 时，服务模式里的「恢复 TLSSC」不再重复回发同一帧。
+  if (!tlsscNrEchoOwns331()) chinaRestoreEcho(bus, id, dlc, data, epoch, ms);
+}
+#define chinaRestoreEcho(...) tlsscNrChinaRestoreHook(__VA_ARGS__)
 #include "web_api.h"
 #include "can_runtime.h"
+#undef chinaRestoreEcho
+#include "tlssc_nr_web.h"
 #include "can_usb_logger_task.h"
+
+// 蓝牙主控任务：立即启动与延后启动共用同一段逻辑
+static void startS3xyTask() {
+  if (s3xyBluetoothEnabled) {
+    BaseType_t retS3xy = xTaskCreatePinnedToCore(s3xyMapperTask, "s3xyMap", 8192, nullptr, 1, &s3xyTaskHandle, 0);
+    if (retS3xy != pdPASS) {
+      P4CAN_SERIAL_PRINTF("S3XY mapper task creation failed: %d\n", retS3xy);
+      // Mapping is diagnostic only; do not reboot or disturb proven CAN logic.
+    }
+  } else {
+    s3xyTaskHandle = nullptr;
+    P4CAN_SERIAL_PRINTLN("S3XY: OFF · BLE task not started");
+  }
+}
+
+// 毫秒级注入启用时：网络与蓝牙延后 2 秒启动，逻辑与立即启动完全相同
+static void tlsscNrDeferredNetTask(void *) {
+  vTaskDelay(pdMS_TO_TICKS(2000));
+  wifiApBootStart();
+  tlsscNrRegisterRoutes();
+  BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
+  if (retWeb != pdPASS) {
+    P4CAN_SERIAL_PRINTF("Web task creation failed: %d\n", retWeb);
+    restartP4CanSafely();
+  }
+  startS3xyTask();
+  P4CAN_SERIAL_PRINTLN("[TLSSC-NR] network started (deferred 2 s)");
+  vTaskDelete(nullptr);
+}
 
 void setup() {
   const uint32_t diagnosticBootId = esp_random();
@@ -228,6 +269,7 @@ void setup() {
   fsdSettingsLoad();
   gearShiftConfigLoad();
   serviceSettingsLoad();
+  tlssNrLoad();  // TLSSC 免重启：开关 + 缓存的 0x331（独立 NVS 命名空间）
   lightingSettingsLoad();
   continuousApControlLoad();
   nagCfgLoad();
@@ -304,6 +346,10 @@ void setup() {
   if(xTaskCreatePinnedToCore(gearShiftTask,"autoShift",12288,nullptr,2,nullptr,0)!=pdPASS)restartP4CanSafely();
   if(xTaskCreatePinnedToCore(lightingTask,"lighting",4096,nullptr,1,nullptr,0)!=pdPASS)restartP4CanSafely();
   bootCaptureMarkOnce(&bootCapCanTasksStartedMs);
+  // TLSSC 免重启补发任务：先于 Wi-Fi 启动。缓存帧有效且三个开关都开着时，
+  // 上电初期允许直接经 CAN B 抢发（毫秒级注入），不等三路控制器与 TX epoch 就绪。
+  if(xTaskCreatePinnedToCore(tlsscNrTask,"tlsscNr",4096,nullptr,3,nullptr,0)!=pdPASS)restartP4CanSafely();
+  tlssNrFastArm();
 
   BaseType_t retSup = xTaskCreatePinnedToCore(canSupervisorTask, "canSup", 6144, nullptr, 3, &canSupervisorHandle, 0);
   if (retSup != pdPASS) {
@@ -313,27 +359,26 @@ void setup() {
 
   P4CAN_SERIAL_PRINTF("[BOOT] CAN RX tasks started at %lu ms\n", (unsigned long)(millis() - bootTime));
 
-  // Start Wi-Fi/web after the CAN receive path is live.
-  wifiApBootStart();
-  BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
-  if (retWeb != pdPASS) {
-    P4CAN_SERIAL_PRINTF("Web task creation failed: %d\n", retWeb);
-    restartP4CanSafely();
+  // Start Wi-Fi/web after the CAN receive path is live. 毫秒级注入启用时，网络与蓝牙
+  // 延后 2 秒再起，让上电初期的 CPU 与总线留给 0x331 抢发。
+  const bool deferNetwork = tlssNrFastArmed;
+  if (!deferNetwork) {
+    wifiApBootStart();
+    tlsscNrRegisterRoutes();
+    BaseType_t retWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
+    if (retWeb != pdPASS) {
+      P4CAN_SERIAL_PRINTF("Web task creation failed: %d\n", retWeb);
+      restartP4CanSafely();
+    }
+  } else {
+    if (xTaskCreatePinnedToCore(tlsscNrDeferredNetTask, "tlsscNet", 4096, nullptr, 1, nullptr, 0) != pdPASS)
+      restartP4CanSafely();
   }
 
   // S3XY BLE task runs independently on core 0. If Bluetooth Master is OFF it
   // never initializes BLEDevice at all. If ON, the mapper remains lazy with no
   // saved target and auto-initializes for saved targets or explicit commands.
-  if (s3xyBluetoothEnabled) {
-    BaseType_t retS3xy = xTaskCreatePinnedToCore(s3xyMapperTask, "s3xyMap", 8192, nullptr, 1, &s3xyTaskHandle, 0);
-    if (retS3xy != pdPASS) {
-      P4CAN_SERIAL_PRINTF("S3XY mapper task creation failed: %d\n", retS3xy);
-      // Mapping is diagnostic only; do not reboot or disturb proven CAN logic.
-    }
-  } else {
-    s3xyTaskHandle = nullptr;
-    P4CAN_SERIAL_PRINTLN("S3XY: OFF · BLE task not started");
-  }
+  startS3xyTask();
 
   P4CAN_SERIAL_PRINTLN("BOOT OK");
   canUsbStartTask();
