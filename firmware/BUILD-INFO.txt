@@ -1,0 +1,15 @@
+P4CAN stable.1（自编译，中文后台）
+基座: 06066060606060/P4can-universal-unlock v3.35.3 (b5fb9d5)，主线代码未改动
+加入: tlssc_norestart.h（取自 VictorHall6055 plus v3.35.3.10）+ 毫秒级注入（自行实现）
+工具链: arduino-esp32 core 3.3.12, ChipVariant=postv3 (REV3.X)
+分区: nvs 0x9000 / otadata 0xe000 / app0 0x10000 / app1 0x310000 / ffat / coredump
+
+整包 P4-CAN-Universal-v3.35.3-stable.1.C6.zh-CN.FULLFLASH.REV3.X.merged.bin
+  33,554,432 B  sha256 74981499cb322b1de6d39438ab4a9af37372479df27dd47836f0f9bb5143e1da
+OTA  P4-CAN-Universal-v3.35.3-stable.1.C6.zh-CN.OTA.REV3.X.bin
+   1,671,808 B  sha256 58b37500a68b6f8b96cc16d145a42ca50bd7e2db06283d4f3fe6f621d14affb4
+
+整包刷写（网页烧录器）: 地址 0x0 / 32MB / dio / 80m / 先擦除整片 / usb_reset / 460800
+bootloader 头 e9 03 02 5f = DIO + 32MB + 80MHz
+
+状态: 编译通过、整包结构校验通过；未上实车/台架验证。

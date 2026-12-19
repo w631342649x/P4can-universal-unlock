@@ -7,6 +7,52 @@ import sys
 import tempfile
 
 
+def inject_tlssc_nr_panel(page, fragment):
+    """Insert the TLSSC no-restart panel into the upstream Chinese dashboard.
+
+    The upstream page is left untouched; the row, panel and script live in the
+    fragment file, separated by '##NAME##' marker lines.
+    """
+    html = page.read_text(encoding='utf-8')
+    if 'id="panelTlsscNr"' in html:
+        raise SystemExit('TLSSC no-restart panel is already present')
+    parts, name = {}, None
+    for line in fragment.read_text(encoding='utf-8').splitlines(keepends=True):
+        if line.startswith('##') and line.rstrip().endswith('##'):
+            name = line.strip()
+            parts[name] = ''
+        elif name:
+            parts[name] += line
+    anchors = {
+        # (anchor text, where the fragment goes: before the anchor, right after
+        #  the anchor, or after the line that contains the anchor)
+        '##ROW##': ('<div class="listrow clickable" data-panel="panelOta">', 'before'),
+        '##PANEL##': ('</section></div></section>', 'replace'),  # placeholder, set below
+        '##JS##': ("$('chinaRestore').onchange=()=>changeServiceSettings(false);", 'after-line'),
+        '##POLL##': ("pollDue('serviceSettings',800,fetchServiceSettings,now,force);", 'after-line'),
+    }
+    # The service-mode panel ends with this unique sentence; the no-restart panel
+    # is inserted directly behind it, on the same long line.
+    tail = html[html.index('<section class="panel" id="panelServiceMode">'):]
+    end = tail.index('</section></div></section>') + len('</section></div></section>')
+    service_panel = tail[:end]
+    service_end = next(service_panel[-n:] for n in (24, 40, 60, 80, 120, 200) if html.count(service_panel[-n:]) == 1)
+    anchors['##PANEL##'] = (service_end, 'after-anchor')
+    parts = {k: v.lstrip('\n') for k, v in parts.items()}
+    for key, (anchor, where) in anchors.items():
+        if html.count(anchor) != 1:
+            raise SystemExit(f'Cannot inject {key}: anchor found {html.count(anchor)} times')
+        at = html.index(anchor)
+        if where == 'before':
+            html = html[:at] + parts[key] + html[at:]
+        elif where == 'after-anchor':
+            html = html[:at + len(anchor)] + parts[key] + html[at + len(anchor):]
+        else:
+            at = html.index('\n', at) + 1 if '\n' in html[at:] else len(html)
+            html = html[:at] + parts[key] + html[at:]
+    page.write_text(html, encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
@@ -32,6 +78,7 @@ def main():
     sketch = work / sketches[0].stem
     shutil.copytree(project, sketch, ignore=ignore)
     shutil.copyfile(chinese, sketch / 'dashboard_source.html')
+    inject_tlssc_nr_panel(sketch / 'dashboard_source.html', project / 'zh-CN/tlssc_nr_panel.zh-CN.html')
     subprocess.run([sys.executable, str(sketch / 'tools/build_dashboard.py')],
                    check=True, stdout=subprocess.DEVNULL)
     print(sketch)
