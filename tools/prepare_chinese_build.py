@@ -50,6 +50,18 @@ def inject_tlssc_nr_panel(page, fragment):
         else:
             at = html.index('\n', at) + 1 if '\n' in html[at:] else len(html)
             html = html[:at] + parts[key] + html[at:]
+    # The upstream Chinese page still carries three English sentences in
+    # renderSettingsLite(); they overwrite the Chinese descriptions whenever the
+    # Settings page refreshes. Swap them for the Chinese wording used elsewhere
+    # on the same page.
+    for english, chinese in (
+        ('"Trigger turn signal automatically in NOA"', '"在 NOA 变道时自动触发转向灯"'),
+        ('"View the current Summon session and status."', '"查看当前召唤会话和状态。"'),
+        ('"Off-Highway lane change"', '"非高速道路变道"'),
+    ):
+        if html.count(english) != 1:
+            raise SystemExit(f'Cannot fix untranslated text: {english} found {html.count(english)} times')
+        html = html.replace(english, chinese)
     page.write_text(html, encoding='utf-8')
 
 
